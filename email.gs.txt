@@ -1,0 +1,291 @@
+// ============================================================
+// EMAIL REPORTS - file "EmailReports.gs"   (NEW file: add it next to WebApp.gs)
+//
+// Machine Console production report (same layout and columns as the Machine Console "Print report"),
+// sent automatically by e-mail with a PDF attached:
+//   1) DAY report    every day at ~10:00 PM  -> today  09:45 AM  to  09:45 PM
+//   2) NIGHT report  every day at ~10:00 AM  -> yesterday 09:45 PM  to  today 09:45 AM
+// If Day / Night was chosen on the Machine Console form, the entry is shown in that shift; otherwise the time of the entry decides.
+// A late entry of the other shift goes out with the next mail.
+// Nothing in the old code is changed. This file only READS PROCESS_LOG, MACHINE_PLAN and RAW_Data
+// (through plogSheet_, mpAll_, getRawData and C of the existing code) and sends e-mails.
+//
+// FIRST TIME (once):
+//   1. Run  emrSendTest   from the editor -> Google asks for permission (send e-mail) -> Allow.
+//      A test mail (subject starts with [TEST]) goes to the addresses below.
+//   2. Run  emrInstallTriggers   -> the two daily triggers are created.
+// To stop:  run  emrRemoveTriggers.
+// ============================================================
+
+const EMR_TO = ["abhishek100431@gmail.com", "sitafinearts@gmail.com"];
+
+// Time windows (24 h, script time zone). The DAY window ends where the NIGHT window starts, so no entry is counted twice or left out.
+// SHIFTS:  DAY = EMR_DAY_FROM -> EMR_NIGHT_FROM,  NIGHT = EMR_NIGHT_FROM -> EMR_DAY_FROM (next morning)
+const EMR_DAY_FROM = "09:45", EMR_NIGHT_FROM = "21:45";
+const EMR_DAY_SEND = { hour: 22, minute: 0 };              // when the DAY report is e-mailed (Google may fire a trigger up to 15 min early / late)
+const EMR_NIGHT_SEND = { hour: 10, minute: 0 };             // when the NIGHT report is e-mailed
+const EMR_TZ = "Asia/Kolkata";                             // triggers run in this time zone
+
+const EMR_SEND_IF_EMPTY = true;      // true = a mail "no production entries" is sent even when nothing was printed
+const EMR_ATTACH_PDF = true;         // true = the report is also attached as a PDF
+// The Machine Console shows only these machines (same as its Print report). Other machines are left out unless EMR_OTHER_MACHINES is true.
+const EMR_MACHINES = [["SM 102 · 6C", /^SM102/], ["SM 72 · 5C", /^SM72/]];
+const EMR_OTHER_MACHINES = false;
+
+// ---------- small helpers ----------
+const emrEsc_ = s => String(s == null ? "" : s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+const emrStr_ = v => v == null ? "" : String(v).trim();
+function emrNum_(n) {                                   // Indian grouping: 1,23,456
+  n = Math.round((Number(n) || 0) * 10) / 10;
+  const neg = n < 0, p = Math.abs(n).toString().split("."), i = p[0];
+  const last3 = i.slice(-3), rest = i.slice(0, -3);
+  return (neg ? "-" : "") + (rest ? rest.replace(/\B(?=(\d{2})+(?!\d))/g, ",") + "," : "") + last3 + (p[1] ? "." + p[1] : "");
+}
+function emrMachine_(name) {
+  const k = emrStr_(name).toUpperCase().replace(/[^A-Z0-9]/g, "");
+  const h = EMR_MACHINES.find(x => x[1].test(k));
+  return h ? h[0] : "";
+}
+function emrMs_(s) {                                    // "dd/MM/yyyy HH:mm" -> ms (script time zone)
+  const m = /^(\d{2})\/(\d{2})\/(\d{4})\s+(\d{2}):(\d{2})/.exec(emrStr_(s));
+  return m ? Utilities.parseDate(m[3] + "-" + m[2] + "-" + m[1] + " " + m[4] + ":" + m[5], EMR_TZ, "yyyy-MM-dd HH:mm").getTime() : 0;
+}
+function emrDur_(ms) {
+  const m = Math.max(0, Math.round(ms / 60000));
+  return m < 60 ? m + " min" : Math.floor(m / 60) + " h " + ("0" + (m % 60)).slice(-2) + " min";
+}
+const emrMin_ = hhmm => { const m = /^(\d{1,2}):(\d{2})$/.exec(hhmm); return +m[1] * 60 + +m[2]; };
+function emrShift_(ms) {                                // DAY / NIGHT from the time of day (script time zone)
+  const t = emrMin_(emrFmt_(new Date(ms), "HH:mm"));
+  return t >= emrMin_(EMR_DAY_FROM) && t < emrMin_(EMR_NIGHT_FROM) ? "DAY" : "NIGHT";
+}
+const EMR_SHIFT_RE = /(?:^| · )(Day|Night) shift(?= · |$)/;      // the shift chosen on the Machine Console (optional) is kept inside Remarks
+const emrAt_ = (ymd, hhmm) => Utilities.parseDate(ymd + " " + hhmm, EMR_TZ, "yyyy-MM-dd HH:mm");
+const emrYmd_ = d => Utilities.formatDate(d, EMR_TZ, "yyyy-MM-dd");
+const emrFmt_ = (d, f) => Utilities.formatDate(d, EMR_TZ, f);
+
+// the window of each report, worked out from "now"
+function emrWindow_(kind, now) {
+  now = now || new Date();
+  const today = emrYmd_(now);
+  if (kind === "day") return { kind: kind, from: emrAt_(today, EMR_DAY_FROM), to: emrAt_(today, EMR_NIGHT_FROM), title: "Day Production Report" };
+  const y = emrYmd_(new Date(emrAt_(today, "12:00").getTime() - 86400000));
+  return { kind: kind, from: emrAt_(y, EMR_NIGHT_FROM), to: emrAt_(today, EMR_DAY_FROM), title: "Night Production Report" };
+}
+
+// ---------- reading the data ----------
+// client + job name of every WT|Lot (from RAW_Data, read only). A failure only leaves the client column empty.
+function emrClients_() {
+  const map = {};
+  try {
+    getRawData().forEach(r => {
+      const k = emrStr_(r[C.WT]).toUpperCase() + "|" + emrStr_(r[C.LOT]);
+      if (!(k in map)) map[k] = { client: emrStr_(r[C.CLIENT]), job: emrStr_(r[C.JOB]) };
+    });
+  } catch (e) { Logger.log("emrClients_: " + e); }
+  return map;
+}
+
+const EMR_STATUS = { COMPLETED: "Printed", RUNNING: "In print", HOLD: "On hold", PENDING: "Waiting" };   // same words as the Print report
+const EMR_REM_RE = /^Machine Console(?: · (?:not in plan|WT entry|printed|in print))?(?: · started \d{2}\/\d{2}\/\d{4} \d{2}:\d{2})?(?: · )?/;
+
+// One row per job, like the Print report. Rows = jobs that have a PRINTED entry inside the window,
+// plus jobs that are "In print" (running) on a machine at the moment.
+function emrRows_(win) {
+  const order = EMR_MACHINES.map(x => x[0]), mi = m => { const i = order.indexOf(m); return i < 0 ? 99 : i; };
+  const plan = {};
+  mpAll_().forEach(x => { if (!x.removed) plan[x.o.ref] = x.o; });
+  const cli = emrClients_(), g = {};
+  const sh = plogSheet_(), last = sh.getLastRow();
+  if (last >= 2) {
+    const n = Math.min(last - 1, 4000);                                        // the latest 4000 entries are enough for one day
+    sh.getRange(last - n + 1, 1, n, PLOG_HDR.length).getValues().forEach(v => {
+      if (plogDeleted_(v) || emrStr_(v[3]).toUpperCase() !== "PRINTED") return;
+      const ts = v[9];
+      if (!(ts instanceof Date) || ts < win.from || ts >= win.to) return;
+      // shift of the entry: the one chosen on the form, else by its time.  An entry typed late (e.g. a Night entry typed after the
+      // 10 AM mail) is in the time window of the next mail, so it goes out with that mail and is still shown with the chosen shift.
+      const chosen = EMR_SHIFT_RE.exec(emrStr_(v[8]).replace(EMR_REM_RE, ""));
+      const shift = chosen ? chosen[1].toUpperCase() : emrShift_(ts.getTime());
+      const ref = emrStr_(v[16]), job = ref ? plan[ref] : null;
+      const notInPlan = !job && emrStr_(v[8]).indexOf("Machine Console · not in plan") === 0;
+      if (!job && !notInPlan) return;                                          // Process Tracking entries are not Machine Console production
+      const mc = emrMachine_(job ? job.machine : v[6]) || (EMR_OTHER_MACHINES ? emrStr_(job ? job.machine : v[6]) : "");
+      if (!mc) return;
+      const key = (job ? ref : emrStr_(v[0])) + "|" + shift;              // Day and Night work of one job are separate lines
+      const o = g[key] || (g[key] = { date: job ? job.date : emrYmd_(ts), machine: mc, wt: job ? job.wt : emrStr_(v[1]), lot: job ? job.lot : emrStr_(v[2]),
+        job: job ? job.job : "", qty: job ? job.qty : "", shift: "DAY",
+        ref: ref, kind: shift, start: job ? job.start : "", sheets: 0, op: "", endMs: 0, rem: [], parts: [], np: !job,
+        status: job ? (EMR_STATUS[job.status] || job.status) : "Printed", hold: job ? job.hold : "" });
+      if (job && job.status === "PENDING") o.status = "Part printed";           // more formas still to print
+      o.sheets += Number(v[4]) || 0;
+      if (emrStr_(v[7])) o.op = emrStr_(v[7]);
+      if (ts.getTime() >= o.endMs) o.endMs = ts.getTime();
+      const rem = emrStr_(v[8]).replace(EMR_REM_RE, "").replace(EMR_SHIFT_RE, "").replace(/^ · /, ""), code = emrStr_(v[19]);
+      if (code) {                                                             // Forma / Artwork entry: shown as its own line under the job
+        const side = emrStr_(v[21]), pages = emrStr_(v[20]);
+        const art = /^AW(\d+)$/.exec(code);
+        o.parts.push({ art: !!art, no: art ? Number(art[1]) : 0, code: code, ts: ts.getTime(), sheets: Number(v[4]) || 0, op: emrStr_(v[7]), rem: rem,
+          name: art ? "Artwork " + art[1] + (pages ? " · " + pages : "") : "Forma " + code + (pages ? " · Pages " + pages : "") + (side ? " · " + ({ F: "Front", B: "Back", "F+B": "Front + Back" }[side] || side) : "") });
+      } else if (rem && o.rem.indexOf(rem) < 0) o.rem.push(rem);              // remarks of a forma / artwork entry stay on its own line
+    });
+  }
+  // jobs that are IN PRINT (running) now and started recently, and are not in the list yet
+  Object.keys(plan).forEach(ref => {
+    const j = plan[ref];
+    if (j.status !== "RUNNING" || Object.keys(g).some(k => g[k].ref === ref)) return;
+    const mc = emrMachine_(j.machine) || (EMR_OTHER_MACHINES ? emrStr_(j.machine) : "");
+    if (!mc) return;
+    const sMs = emrMs_(j.start);
+    if (sMs && (sMs >= win.to.getTime() || sMs < win.from.getTime() - 24 * 3600000)) return;
+    g[ref] = { date: j.date, machine: mc, wt: j.wt, lot: j.lot, job: j.job, qty: j.qty, shift: "DAY", start: j.start, sheets: 0, op: "",
+      endMs: 0, rem: [], parts: [], np: false, status: "In print", hold: "", startMs: sMs };
+  });
+  const rows = Object.keys(g).map(k => g[k]);
+  rows.forEach(o => {
+    const c = cli[emrStr_(o.wt).toUpperCase() + "|" + emrStr_(o.lot)] || {};
+    o.client = c.client || ""; if (!o.job) o.job = c.job || "";
+    o.endTxt = o.endMs ? emrFmt_(new Date(o.endMs), "dd/MM/yyyy HH:mm") : "";
+    const sMs = emrMs_(o.start);
+    o.took = sMs && o.endMs > sMs ? emrDur_(o.endMs - sMs) : "–";
+    o.parts.sort((a, b) => (a.art - b.art) || a.code.localeCompare(b.code, undefined, { numeric: true }) || a.ts - b.ts);
+    if (o.hold) o.rem.push("Hold: " + o.hold);
+    o.k = o.endMs || sMs || 0;
+    o.shift = o.kind || emrShift_(o.k || win.from.getTime());   // entries: their shift; a running job: by its start time
+  });
+  rows.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0) || mi(a.machine) - mi(b.machine) || (a.shift < b.shift ? -1 : a.shift > b.shift ? 1 : 0) || a.k - b.k);
+  return { rows: rows };
+}
+
+// a job with both Day and Night work has two lines, but it is counted as ONE job
+const emrJobs_ = l => new Set(l.map(x => emrStr_(x.wt).toUpperCase() + "|" + emrStr_(x.lot))).size;
+
+// ---------- the report (HTML) ----------
+// MAIL BODY (forPdf = false):  1 title bar  ·  2 totals boxes  ·  3 summary table  ·  4 the PDF is attached
+// PDF       (forPdf = true) :  title bar · info line · production table (same columns as the Machine Console "Print report", date wise) · totals · summary
+function emrHtml_(win, data, forPdf) {
+  const L = data.rows, tot = l => l.reduce((a, x) => a + x.sheets, 0), isDay = win.kind === "day";
+  const fs = forPdf ? 8.5 : 12, INK = "#14213d", SOFT = "#f2f4f7", LN = "#8a93a0";
+  const fdp = s => { const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s || ""); return m ? m[3] + "/" + m[2] + "/" + m[1] : (s || ""); };
+  const wd = s => { const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s || ""); return m ? ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"][new Date(+m[1], +m[2] - 1, +m[3]).getDay()] : ""; };
+  const sameDay = emrYmd_(win.from) === emrYmd_(win.to);
+  const period = sameDay ? fdp(emrYmd_(win.from)) + " · " + emrFmt_(win.from, "HH:mm") + " – " + emrFmt_(win.to, "HH:mm")
+                         : emrFmt_(win.from, "dd/MM/yyyy HH:mm") + " → " + emrFmt_(win.to, "dd/MM/yyyy HH:mm");
+  const th = "background:" + SOFT + ";border:1px solid " + LN + ";padding:4px 5px;text-align:left;font-size:" + (fs - 1.5) + "px;text-transform:uppercase;color:#222";
+  const td = "border:1px solid " + LN + ";padding:4px 5px;vertical-align:top;font-size:" + fs + "px";
+  const tdn = td + ";text-align:right", tdc = td + ";text-align:center";
+  const head = cols => "<tr>" + cols.map(c => "<th style=\"" + th + "\">" + c + "</th>").join("") + "</tr>";
+  const qty = q => q === "" || q == null ? "" : (isNaN(Number(String(q).replace(/,/g, ""))) ? String(q) : emrNum_(String(q).replace(/,/g, "")));
+
+  // title bar
+  let h = "<div style=\"font-family:'Segoe UI',Arial,Helvetica,sans-serif;color:#111;max-width:" + (forPdf ? "100%" : "760px") + "\">" +
+    "<table width=\"100%\" cellspacing=\"0\" cellpadding=\"0\" style=\"border-collapse:separate;background:" + INK + ";border-radius:8px\"><tr>" +
+    "<td style=\"padding:12px 16px;color:#fff\"><div style=\"font-size:10px;letter-spacing:2px;color:#b8c2d6;font-weight:600\">MACHINE CONSOLE</div>" +
+    "<div style=\"font-size:22px;font-weight:bold;margin-top:3px\">Production Report</div>" +
+    "<div style=\"font-size:12px;color:#d6dcea;margin-top:2px\">" + (isDay ? "☀ Day report" : "🌙 Night report") + "</div></td>" +
+    "<td align=\"right\" style=\"padding:6px\"><div style=\"background:#fff;color:" + INK + ";border-radius:6px;padding:7px 18px;text-align:center;display:inline-block\"><div style=\"font-size:10px;font-weight:bold;letter-spacing:2px;color:#555\">PERIOD</div>" +
+    "<div style=\"font-size:" + (forPdf ? 14 : 17) + "px;font-weight:bold;margin-top:2px\">" + emrEsc_(period) + "</div></div></td></tr></table>";
+  if (forPdf) h += "<p style=\"font-size:" + (fs - 0.5) + "px;margin:9px 0\">" + [["Report", isDay ? "Day report" : "Night report"], ["Machine", "All machines"], ["Shift", (isDay ? "Day" : "Night") + " (late " + (isDay ? "Night" : "Day") + " entries included)"], ["Grouped", "Date wise"], ["Showing", "Printed + running jobs"]]
+    .map(x => x[0] + ": <b>" + emrEsc_(x[1]) + "</b>").join(" &nbsp;·&nbsp; ") + "</p>";
+
+  if (!L.length) {                                                             // nothing was printed
+    const accent = isDay ? "#d68910" : "#5b4bb7", soft = isDay ? "#fff6e5" : "#efecfb";
+    h += "<div style=\"margin:12px 0;border:1px solid #d5dbe3;border-left:6px solid " + accent + ";border-radius:8px;background:" + soft + ";padding:22px 20px;text-align:center\">" +
+      "<div style=\"font-size:44px;line-height:1\">" + (isDay ? "☀️" : "🌙") + "</div>" +
+      "<div style=\"font-size:20px;font-weight:bold;margin:10px 0 4px;color:" + INK + "\">" + (isDay ? "Day" : "Night") + " report · No entry</div>" +
+      "<div style=\"font-size:14px;color:#333\">No production (Printed) entry was saved on the Machine Console in this period.</div>" +
+      "<div style=\"font-size:12px;color:#666;margin-top:8px\">If the machines ran during this time, please check the Machine Console. The entries may not have been saved yet.</div></div>";
+  } else if (forPdf) {                                                         // the production table is shown in the PDF only
+    // date wise groups (same columns as the Print report)
+    const dates = [];
+    L.forEach(x => { if (dates.indexOf(x.date) < 0) dates.push(x.date); });
+    const cols = ["#", "Machine", "Shift", "WT / Lot", "Client", "Job", "Order qty", "Counter (sheets)", "Operator", "Start", "End", "Took", "Status", "Remarks"];
+    dates.forEach(d => {
+      const l = L.filter(x => x.date === d);
+      h += "<table width=\"100%\" cellspacing=\"0\" cellpadding=\"0\" style=\"border-collapse:collapse;margin-top:12px\"><tr><td style=\"background:" + SOFT + ";border:1px solid " + LN + ";border-bottom:0;border-right:0;padding:5px 8px;font-size:" + (fs + 1) + "px\"><b>📅 " +
+        emrEsc_(fdp(d) + " · " + wd(d)) + "</b></td><td align=\"right\" style=\"background:" + SOFT + ";border:1px solid " + LN + ";border-bottom:0;border-left:0;padding:5px 8px;font-size:" + (fs - 0.5) + "px;color:#333\">" +
+        l.length + " entr" + (l.length === 1 ? "y" : "ies") + " · " + emrNum_(tot(l)) + " sheets</td></tr></table>" +
+        "<table width=\"100%\" cellspacing=\"0\" cellpadding=\"0\" style=\"border-collapse:collapse;margin-bottom:6px\">" + head(cols);
+      l.forEach((x, i) => {
+        h += "<tr><td style=\"" + tdc + "\">" + (i + 1) + "</td><td style=\"" + td + "\">" + emrEsc_(x.machine) + "</td><td style=\"" + td + "\">" + (x.shift === "NIGHT" ? "🌙 Night" : "☀ Day") +
+          "</td><td style=\"" + td + "\"><b>" + emrEsc_(x.wt) + "</b>" + (x.lot ? " / " + emrEsc_(x.lot) : "") + (x.np ? "<br><span style=\"font-size:" + (fs - 2) + "px;color:#555\">not in plan</span>" : "") + "</td><td style=\"" + td + "\">" + emrEsc_(x.client) +
+          "</td><td style=\"" + td + "\">" + emrEsc_(x.job) + "</td><td style=\"" + tdn + "\">" + emrEsc_(qty(x.qty)) + "</td><td style=\"" + tdn + "\">" + (x.sheets ? "<b>" + emrNum_(x.sheets) + "</b>" : "–") +
+          "</td><td style=\"" + td + "\">" + emrEsc_(x.op || "–") + "</td><td style=\"" + td + "\">" + emrEsc_(x.start || "–") + "</td><td style=\"" + td + "\">" + emrEsc_(x.endTxt || "–") +
+          "</td><td style=\"" + td + "\">" + emrEsc_(x.took) + "</td><td style=\"" + td + "\"><b>" + emrEsc_(x.status) + "</b></td><td style=\"" + td + "\">" + emrEsc_(x.rem.join(" · ")) + "</td></tr>";
+        x.parts.forEach(p => {                                                 // one line for every forma / artwork entry, under its job
+          const c = "background:#fafbfc;" + td;
+          h += "<tr><td style=\"" + c + "\"></td><td colspan=\"6\" style=\"" + c + ";padding-left:14px\">↳ " + emrEsc_(p.name) + "</td><td style=\"" + c + ";text-align:right\">" + emrNum_(p.sheets) +
+            "</td><td style=\"" + c + "\">" + emrEsc_(p.op || "–") + "</td><td style=\"" + c + "\"></td><td style=\"" + c + "\">" + emrEsc_(emrFmt_(new Date(p.ts), "dd/MM/yyyy HH:mm")) +
+            "</td><td style=\"" + c + "\"></td><td style=\"" + c + "\"></td><td style=\"" + c + "\">" + emrEsc_(p.rem) + "</td></tr>";
+        });
+      });
+      h += "</table>";
+    });
+  }
+
+  // totals (now shown together with the summary, AFTER the production table)
+  const D = L.filter(x => x.shift === "DAY"), N = L.filter(x => x.shift === "NIGHT");
+  const box = (lab, val, sub) => "<td style=\"border:1.5px solid " + INK + ";border-radius:8px;padding:7px 12px;background:#fff\"><div style=\"font-size:9.5px;letter-spacing:1px;text-transform:uppercase;color:#555;font-weight:bold\">" + lab +
+    "</div><div style=\"font-size:20px;font-weight:bold;color:" + INK + "\">" + val + "</div>" + (sub ? "<div style=\"font-size:10.5px;color:#555\">" + sub + "</div>" : "") + "</td>";
+  h += "<table width=\"100%\" cellspacing=\"6\" cellpadding=\"0\" style=\"border-collapse:separate;margin:0 -6px\"><tr>" + box("Total jobs", emrJobs_(L), "") + box("Total sheets", emrNum_(tot(L)), "") +
+    box("☀ Day shift", emrNum_(tot(D)), D.length + " job" + (D.length === 1 ? "" : "s")) + box("🌙 Night shift", emrNum_(tot(N)), N.length + " job" + (N.length === 1 ? "" : "s")) + "</tr></table>";
+
+  // summary : machine x shift  (always shown, zeros when there is no entry)
+  const ms = EMR_MACHINES.map(x => x[0]); L.forEach(x => { if (ms.indexOf(x.machine) < 0) ms.push(x.machine); });
+  h += "<h3 style=\"font-size:" + (fs + 1) + "px;margin:16px 0 4px\">Summary · machine × shift</h3><table cellspacing=\"0\" cellpadding=\"0\" style=\"border-collapse:collapse;min-width:60%\">" +
+    head(["Machine", "Day entries", "Day sheets", "Night entries", "Night sheets", "Total entries", "Total sheets"]);
+  ms.forEach(m => {
+    const a = L.filter(x => x.machine === m && x.shift === "DAY"), b = L.filter(x => x.machine === m && x.shift === "NIGHT");
+    h += "<tr><td style=\"" + td + "\"><b>" + emrEsc_(m) + "</b></td><td style=\"" + tdc + "\">" + a.length + "</td><td style=\"" + tdc + "\">" + emrNum_(tot(a)) + "</td><td style=\"" + tdc + "\">" + b.length +
+      "</td><td style=\"" + tdc + "\">" + emrNum_(tot(b)) + "</td><td style=\"" + tdc + "\"><b>" + (a.length + b.length) + "</b></td><td style=\"" + tdc + "\"><b>" + emrNum_(tot(a) + tot(b)) + "</b></td></tr>";
+  });
+  h += "<tr style=\"background:" + SOFT + "\"><td style=\"" + td + "\"><b>TOTAL</b></td><td style=\"" + tdc + "\">" + D.length + "</td><td style=\"" + tdc + "\">" + emrNum_(tot(D)) + "</td><td style=\"" + tdc + "\">" + N.length +
+    "</td><td style=\"" + tdc + "\">" + emrNum_(tot(N)) + "</td><td style=\"" + tdc + "\"><b>" + L.length + "</b></td><td style=\"" + tdc + "\"><b>" + emrNum_(tot(L)) + "</b></td></tr></table>";
+
+  if (!forPdf && L.length) h += "<p style=\"font-size:13px;margin:14px 0 0;padding:9px 12px;background:#f2f4f7;border:1px solid #c9ced6;border-radius:8px\">📎 <b>Full production details</b> (every job, counter, operator, start / end) are in the attached <b>PDF</b>.</p>";
+  h += "<table width=\"100%\" cellspacing=\"0\" cellpadding=\"0\" style=\"margin-top:14px;border-top:1px solid #c9ced6\"><tr><td style=\"padding-top:5px;font-size:10px;color:#555\">WT Master ERP · Machine Console</td>" +
+    "<td align=\"right\" style=\"padding-top:5px;font-size:10px;color:#555\">Sent automatically on " + emrEsc_(emrFmt_(new Date(), "dd/MM/yyyy HH:mm")) + "</td></tr></table></div>";
+  return h;
+}
+
+// ---------- sending ----------
+function emrSend_(kind, test) {
+  const win = emrWindow_(kind), data = emrRows_(win);
+  if (!data.rows.length && !EMR_SEND_IF_EMPTY && !test) return { sent: false, jobs: 0 };
+  const sheets = data.rows.reduce((a, x) => a + x.sheets, 0);
+  const label = emrFmt_(win.from, "dd MMM") + (emrFmt_(win.from, "yyyyMMdd") === emrFmt_(win.to, "yyyyMMdd") ? "" : " – " + emrFmt_(win.to, "dd MMM yyyy")) + (emrFmt_(win.from, "yyyyMMdd") === emrFmt_(win.to, "yyyyMMdd") ? " " + emrFmt_(win.to, "yyyy") : "");
+  const subject = (test ? "[TEST] " : "") + "WT Master ERP · " + win.title + " · " + label + (data.rows.length ? " · " + emrJobs_(data.rows) + " job" + (emrJobs_(data.rows) === 1 ? "" : "s") + " · " + emrNum_(sheets) + " sheets" : " · NO ENTRY");
+  const opts = { htmlBody: emrHtml_(win, data, false), name: "WT Master ERP" };
+  if (EMR_ATTACH_PDF && data.rows.length) {                                    // no PDF when there is nothing to show
+    try {
+      const full = "<html><head><meta charset=\"utf-8\"><style>@page{size:A4 landscape;margin:8mm}body{margin:0}</style></head><body>" + emrHtml_(win, data, true) + "</body></html>";
+      opts.attachments = [Utilities.newBlob(full, "text/html", "report.html").getAs("application/pdf").setName("Machine_Console_" + (kind === "day" ? "Day" : "Night") + "_" + emrFmt_(win.to, "yyyy-MM-dd") + ".pdf")];
+    } catch (e) { Logger.log("emr PDF: " + e); }                               // the mail is still sent without the PDF
+  }
+  MailApp.sendEmail(EMR_TO.join(","), subject, win.title + (data.rows.length ? ": " + emrJobs_(data.rows) + " jobs, " + emrNum_(sheets) + " sheets." : ": no production entry in this period.") + " Open this e-mail in an HTML viewer to see the full report.", opts);
+  return { sent: true, jobs: data.rows.length, sheets: sheets };
+}
+
+// ---------- functions called by the triggers ----------
+function emrSendDayReport() { return emrSend_("day", false); }
+function emrSendNightReport() { return emrSend_("night", false); }
+
+// ---------- run these by hand from the editor ----------
+function emrSendTest() {                                                       // sends BOTH reports once, subject starts with [TEST]
+  Logger.log("DAY:   " + JSON.stringify(emrSend_("day", true)));
+  Logger.log("NIGHT: " + JSON.stringify(emrSend_("night", true)));
+}
+
+function emrInstallTriggers() {
+  emrRemoveTriggers();
+  ScriptApp.newTrigger("emrSendDayReport").timeBased().inTimezone(EMR_TZ).everyDays(1).atHour(EMR_DAY_SEND.hour).nearMinute(EMR_DAY_SEND.minute).create();
+  ScriptApp.newTrigger("emrSendNightReport").timeBased().inTimezone(EMR_TZ).everyDays(1).atHour(EMR_NIGHT_SEND.hour).nearMinute(EMR_NIGHT_SEND.minute).create();
+  Logger.log("Triggers created: Day report ~" + EMR_DAY_SEND.hour + ":" + ("0" + EMR_DAY_SEND.minute).slice(-2) + ", Night report ~" + EMR_NIGHT_SEND.hour + ":" + ("0" + EMR_NIGHT_SEND.minute).slice(-2) + " (" + EMR_TZ + ")");
+}
+
+function emrRemoveTriggers() {
+  ScriptApp.getProjectTriggers().forEach(t => {
+    const f = t.getHandlerFunction();
+    if (f === "emrSendDayReport" || f === "emrSendNightReport") ScriptApp.deleteTrigger(t);
+  });
+}
